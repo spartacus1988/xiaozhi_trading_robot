@@ -97,6 +97,9 @@ const AssetConfig kAssets[] = {
     {"doge",  {"DOGE-USD"},    "Dogecoin",         "1d", "1m", 5},
     {"trump", {"TRUMP-USD", "OFFICIAL-TRUMP-USD", "TRUMP35336-USD"},
                "Official Trump", "1d", "1m", 4},
+    // US stock: 1 day of 1 minute bars like the crypto rows. Outside market
+    // hours the last candle simply stays put and the bot scores the close.
+    {"nvda",  {"NVDA"},        "NVIDIA",           "1d", "1m", 2},
 };
 constexpr size_t kAssetCount = sizeof(kAssets) / sizeof(kAssets[0]);
 

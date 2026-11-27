@@ -54,8 +54,8 @@ public:
      * @brief Fetch fresh candles, compute indicators, run the trading bot
      *        for one cycle and persist its state.
      *
-     * @param asset One of "gold", "btc", "eth", "ltc", "doge" or "trump"
-     *              (case-insensitive).
+     * @param asset One of "gold", "btc", "eth", "ltc", "doge", "trump" or
+     *              "nvda" (case-insensitive).
      * @return The MCP tool payload as a JSON string. On failure it is an
      *         object with a single "error" key.
      */
@@ -69,7 +69,7 @@ public:
      * in the background task, which walks all monitored assets in turn.
      *
      * @param asset "all" (the default) monitors every asset, otherwise one of
-     *              "gold", "btc", "eth", "ltc", "doge", "trump"
+     *              "gold", "btc", "eth", "ltc", "doge", "trump", "nvda"
      *              (case-insensitive).
      * @param interval_sec polling period, clamped to [10, 3600] seconds.
      * @return JSON with the monitor state plus one first-cycle report per

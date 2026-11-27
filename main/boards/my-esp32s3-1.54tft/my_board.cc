@@ -1341,8 +1341,8 @@ public:
             "reduce them to an overall score and run one cycle of the trading bot.\n"
             "Args:\n"
             "  `asset`: one of `gold` (Gold futures, GC=F), `btc` (Bitcoin), `eth` "
-            "(Ethereum), `ltc` (Litecoin), `doge` (Dogecoin) or `trump` (Official "
-            "Trump). Defaults to `btc`.\n"
+            "(Ethereum), `ltc` (Litecoin), `doge` (Dogecoin), `trump` (Official "
+            "Trump) or `nvda` (NVIDIA). Defaults to `btc`.\n"
             "Returns: a JSON object with:\n"
             "  - price and per-indicator values with a short reading;\n"
             "  - `score` from -6 (strong bearish) to +6 (strong bullish) and a `verdict`;\n"
@@ -1350,8 +1350,8 @@ public:
             "TIME_EXIT or WAIT), message, cash, position and total equity.\n"
             "The bot state is persisted on the device, so calling this tool can open or "
             "close a position and change the balance. Use it when the user asks for the "
-            "gold/Bitcoin/ETH/LTC/DOGE/TRUMP price, the current market signal or the "
-            "bot's portfolio.",
+            "gold/Bitcoin/ETH/LTC/DOGE/TRUMP/NVIDIA price, the current market signal or "
+            "the bot's portfolio.",
             PropertyList({
                 Property("asset", kPropertyTypeString, std::string("btc"))
             }),
@@ -1366,7 +1366,7 @@ public:
             "Start, stop or inspect the background market monitor: a task that keeps "
             "analyzing the market on its own every `interval_sec` seconds, without "
             "waiting for anyone to ask. By default it watches ALL available assets "
-            "at once (gold, btc, eth, ltc, doge, trump) in one round per interval; "
+            "at once (gold, btc, eth, ltc, doge, trump, nvda) in one round per interval; "
             "pass a single `asset` to watch only that one.\n"
             "While it runs the device plays a sound and shows a message on its display "
             "when the trading bot actually opens or closes a position (BUY, "
@@ -1384,8 +1384,8 @@ public:
             "position state are not, they survive in flash.\n"
             "Args:\n"
             "  `action`: `start` (default), `stop` or `status`.\n"
-            "  `asset`: `all` (default), `gold`, `btc`, `eth`, `ltc`, `doge` or "
-            "`trump`, used by `start`.\n"
+            "  `asset`: `all` (default), `gold`, `btc`, `eth`, `ltc`, `doge`, "
+            "`trump` or `nvda`, used by `start`.\n"
             "  `interval_sec`: polling period for `start`, 10-3600 seconds, "
             "defaults to 60.\n"
             "Returns: for `start` a `monitor` object with `assets` and one fresh "
