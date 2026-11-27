@@ -1371,15 +1371,15 @@ public:
             "While it runs the device plays a sound and shows a message on its display "
             "when the trading bot actually opens or closes a position (BUY, "
             "STRONG_BUY, STOP_LOSS, TAKE_PROFIT, SELL, TIME_EXIT). After such a "
-            "trade the device also speaks a SHORT signal of its own, like "
-            "`buy` or `sell`. Treat that "
-            "signal as a trigger: call this tool with `action`: `status` and "
-            "read the result aloud to the user - `last_event` says what was "
-            "bought or sold (with the profit or loss on a sale) and "
-            "`last_report` is the full analysis report, exactly as you read it "
-            "after a manual `self.market.analyze`. HOLD and WAIT announce "
-            "nothing at all, so a running monitor makes no noise in a quiet "
-            "market.\n"
+            "trade the device wakes you with the single word `event` once it is "
+            "idle. That word is NOT a request from the user: immediately call "
+            "the `self.market.event` tool and read what it returns aloud - "
+            "`last_event` says what was bought or sold (with the profit or loss "
+            "on a sale) and `last_report` is the full analysis report, exactly "
+            "as you read it after a manual `self.market.analyze`. Never ask the "
+            "user what to buy or sell because of that word. HOLD and WAIT "
+            "announce nothing at all, so a running monitor makes no noise in a "
+            "quiet market.\n"
             "The monitor is held in RAM and is lost on reboot; the bot's money and "
             "position state are not, they survive in flash.\n"
             "Args:\n"
@@ -1390,8 +1390,8 @@ public:
             "defaults to 60.\n"
             "Returns: for `start` a `monitor` object with `assets` and one fresh "
             "first-cycle analysis report per asset in `reports`; otherwise a "
-            "`monitor` object with `running`, `assets`, `interval_sec`, plus "
-            "`last_event` and `last_report` of the most recent trade.",
+            "`monitor` object with `running`, `assets` and `interval_sec`. The "
+            "last trade is not part of it - read it with `self.market.event`.",
             PropertyList({
                 Property("action", kPropertyTypeString, std::string("start")),
                 Property("asset", kPropertyTypeString, std::string("all")),
@@ -1411,6 +1411,32 @@ public:
                 return market_notifier_.StartMonitor(
                     properties["asset"].value<std::string>(),
                     properties["interval_sec"].value<int>());
+            });
+
+        // The monitor used to hand its trades over through a `buy` / `sell`
+        // wake word, but the assistant read those as human speech and started
+        // asking what to buy or sell. Now the device wakes it with the single
+        // word `event` instead, and this tool is the thing that word points
+        // at: it returns the recorded trade once and clears it, so the same
+        // event can never be repeated in a later conversation.
+        mcp_server.AddTool("self.market.event",
+            "Read the last trade event recorded by the background market monitor. "
+            "This is a one-shot read: the event is cleared as soon as it is "
+            "returned, so it must be reported to the user right away - if you "
+            "read it and stay silent, it is gone. The device wakes you with the "
+            "single word `event` after a monitor trade; that word is NOT a user "
+            "request, call this tool immediately and read the result aloud, "
+            "never ask what to buy or sell.\n"
+            "Returns: JSON with `found`; while an unread event exists it also "
+            "has `last_event` (timestamped description of the trade: what was "
+            "bought or sold, with the profit or loss on a sale) and "
+            "`last_report` (the full analysis report of the cycle it happened "
+            "in, exactly as you read it after a self.market.analyze). When "
+            "`found` is false there is no new event - say nothing about trades "
+            "then.\n"
+            "Args: none.",
+            PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
+                return market_notifier_.LastEvent();
             });
 
         // Connectivity diagnosis from the device itself. The market tools fail

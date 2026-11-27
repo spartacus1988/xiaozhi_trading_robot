@@ -53,14 +53,16 @@ std::mutex g_cycle_mutex;
 // A monitor trade has to be spoken by the assistant, but the assistant can
 // only talk through an open conversation, and a running conversation must not
 // be interrupted by an injected wake word (the server drops the session when
-// it sees a listen.detect mid-dialogue). The short wake word signal for a
-// trade is therefore parked here and handed to
-// Application::WakeWordInvoke() once the device is idle again, see
-// DrainAnnouncements(). The full report travels the other way round: it is
-// kept in g_last_report and read by the assistant through
-// self.market.monitor (action=status).
-std::mutex g_announce_mutex;
-std::vector<std::string> g_announcements;
+// it sees a listen.detect mid-dialogue). The wake is therefore parked as a
+// flag and fired with Application::WakeWordInvoke("event") once the device is
+// idle again, see MaybeWakeAssistant(). The word `event` is deliberately not
+// a trade signal: the assistant used to read `buy` / `sell` as human speech
+// and started asking what to buy or sell. It only tells the assistant to call
+// the self.market.event tool, which returns g_last_event (timestamped
+// description of the trade) and g_last_report (the full report of the cycle
+// it happened in) and clears them, so every event is spoken exactly once.
+std::mutex g_event_mutex;
+bool g_wake_pending = false;
 std::string g_last_event;   // human readable description of the last trade
 std::string g_last_report;  // full JSON report of the cycle with that trade
 
@@ -579,34 +581,20 @@ BollingerValue Bollinger(const std::vector<double>& values, int period, double m
 
 // ---------- 4. Signal ----------
 
-// Escapes a string so it survives being embedded in the JSON wake word
-// message: Protocol::SendWakeWordDetected() builds that message by plain
-// string concatenation, so an unescaped quote would break it.
-std::string EscapeForJson(const std::string& text) {
-    std::string out;
-    out.reserve(text.size() + 8);
-    for (char c : text) {
-        if (c == '"' || c == '\\') {
-            out += '\\';
-            out += c;
-        } else if (c == '\n' || c == '\r') {
-            out += ' ';
-        } else {
-            out += c;
-        }
+// Prefixes the event with the wall-clock time it happened so the assistant
+// can tell it is the latest one. Before the RTC has been set by the boot
+// time sync the year reads 1970 - no stamp is printed rather than a wrong
+// one.
+std::string StampEvent(const char* message) {
+    time_t now = time(nullptr);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    if (tm_now.tm_year + 1900 < 2020) {
+        return message;
     }
-    return out;
-}
-
-// Parks a spoken announcement until the device can hand it to the assistant.
-void EnqueueAnnouncement(std::string text) {
-    std::lock_guard<std::mutex> lock(g_announce_mutex);
-    if (g_announcements.size() >= 8) {
-        // Unattended trading must not build an unbounded backlog; the oldest
-        // event is the least relevant one anyway.
-        g_announcements.erase(g_announcements.begin());
-    }
-    g_announcements.push_back(std::move(text));
+    char stamp[32];
+    strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tm_now);
+    return std::string(stamp) + " - " + message;
 }
 
 // The Python script plays a beep on *every* iteration, scaled by |score|
@@ -619,13 +607,16 @@ void EnqueueAnnouncement(std::string text) {
 //
 // What happens on a real trade:
 //  - the popup and the beep stay exactly as they were, in both paths;
-//  - a cycle from the background monitor additionally wakes the assistant
-//    with a *short* signal ("buy" / "sell"). The official server rejects
-//    anything long in a listen.detect ("Detect is only for wake words, do
-//    not send long texts"), so the full report travels the other way round:
-//    on that signal the assistant calls self.market.monitor with
-//    action=status and reads the last_report it returns, exactly like it
-//    reads the result of a manual self.market.analyze call.
+//  - the trade is recorded as the last event (timestamped) for the
+//    self.market.event tool, from the monitor and from a manual
+//    self.market.analyze alike, so that tool always answers with the
+//    genuinely latest one;
+//  - a cycle from the background monitor additionally arms a wake: once the
+//    device is idle it is woken with the single word `event` and the
+//    assistant, per the tool descriptions, calls self.market.event and reads
+//    what it returns aloud - exactly like it reads the result of a manual
+//    self.market.analyze call. The signal used to be "buy" / "sell", but the
+//    assistant read those as human speech and started asking what to buy.
 // @return true when a real trade was announced (HOLD and WAIT return false).
 bool NotifyTrade(const AssetConfig* cfg, const char* action, int score,
                  double price, double pnl_pct, double pnl_usd, double hold_min,
@@ -663,49 +654,48 @@ bool NotifyTrade(const AssetConfig* cfg, const char* action, int score,
         app.Alert("Market", message, "angry", Lang::Sounds::OGG_EXCLAMATION);
     }
 
-    if (announce) {
-        // Remember what the trade was for the monitor status payload, and
-        // queue the short wake word signal for the assistant. The official
-        // xiaozhi.me server rejects anything long in a listen.detect
-        // ("Detect is only for wake words, do not send long texts"), so the
-        // signal is a single short ASCII word.
-        {
-            std::lock_guard<std::mutex> lock(g_announce_mutex);
-            g_last_event = message;
+    // Every trade updates the event record - a manual self.market.analyze
+    // overwrites it just like a monitor cycle does, so the assistant never
+    // hears an event older than the latest one. Only a monitor cycle arms
+    // the wake: a manual call already hands its report to the assistant
+    // right away.
+    {
+        std::lock_guard<std::mutex> lock(g_event_mutex);
+        g_last_event = StampEvent(message);
+        if (announce) {
+            g_wake_pending = true;
         }
-        EnqueueAnnouncement(is_entry ? "buy" : "sell");
     }
     return true;
 }
 
-// Hands the oldest parked announcement to the assistant, but only while the
-// device is idle: injecting a wake word into a running conversation would be
-// dropped or would close the server session. Runs once a second from the
-// monitor sleep loop and again when the monitor stops, so an event that
-// arrived while the device was busy goes out at the next idle window.
-void DrainAnnouncements() {
-    std::string text;
+// Hands the parked wake to the assistant, but only while the device is
+// idle: injecting a wake word into a running conversation would be dropped
+// or would close the server session. Runs once a second from the monitor
+// sleep loop, after every asset round and when the monitor stops, so an
+// event that arrived while the device was busy goes out at the next idle
+// window. The flag is taken under the lock and only armed again if the
+// device turned out to be busy, so one trade can never schedule two wakes.
+void MaybeWakeAssistant() {
     {
-        std::lock_guard<std::mutex> lock(g_announce_mutex);
-        if (g_announcements.empty()) {
+        std::lock_guard<std::mutex> lock(g_event_mutex);
+        if (!g_wake_pending) {
             return;
         }
-        text = g_announcements.front();
-        g_announcements.erase(g_announcements.begin());
+        g_wake_pending = false;
     }
 
-    Application::GetInstance().Schedule([text]() {
+    Application::GetInstance().Schedule([]() {
         auto& app = Application::GetInstance();
         if (app.GetDeviceState() != kDeviceStateIdle) {
             // The device picked up a conversation since the check: keep the
-            // announcement and retry on the next drain instead of cutting in.
-            std::lock_guard<std::mutex> lock(g_announce_mutex);
-            g_announcements.insert(g_announcements.begin(), text);
+            // wake armed and retry on the next call instead of cutting in.
+            std::lock_guard<std::mutex> lock(g_event_mutex);
+            g_wake_pending = true;
             return;
         }
-        ESP_LOGI(TAG, "Asking the assistant to speak the queued market event: '%s' (%u bytes)",
-                 text.c_str(), (unsigned)text.size());
-        app.WakeWordInvoke(EscapeForJson(text));
+        ESP_LOGI(TAG, "Asking the assistant to read the last market event");
+        app.WakeWordInvoke("event");
     });
 }
 
@@ -853,7 +843,8 @@ namespace {
 // and build the report. Both self.market.analyze and the monitor task run this
 // same function, so the two paths can never drift apart. `announce` tells
 // NotifyTrade() whether this cycle came from the background monitor (the
-// assistant must speak the event) or from a tool call (it speaks anyway).
+// assistant must be woken to speak the event) or from a tool call (it
+// already has the report and only the event record is updated).
 bool RunCycle(const AssetConfig* cfg, bool announce,
               std::string& report, std::string& error) {
     // The tool and the monitor task can overlap in time; the NVS state is a
@@ -1056,12 +1047,12 @@ bool RunCycle(const AssetConfig* cfg, bool announce,
         NotifyTrade(cfg, action, score, price, pnl_pct, pnl_usd, hold_time_min,
                     state, announce);
 
-    if (announce && traded) {
-        // Keep the report of the trade itself for self.market.monitor
-        // (action=status): with several assets monitored in parallel the
-        // last *cycle* may belong to another asset, but this report always
-        // matches the last_event queued just above.
-        std::lock_guard<std::mutex> lock(g_announce_mutex);
+    if (traded) {
+        // Keep the report of the trade itself for the self.market.event
+        // tool: with several assets monitored in parallel the last *cycle*
+        // may belong to another asset, but this report always matches the
+        // last_event recorded just above.
+        std::lock_guard<std::mutex> lock(g_event_mutex);
         g_last_report = result;
     }
 
@@ -1114,8 +1105,9 @@ std::string MarketNotifier::Analyze(const std::string& asset) {
 
 // Serialises the monitor state into the tool payload. `reports`, when given,
 // are the fresh first-cycle reports of a start call and travel as a "reports"
-// array; a status call passes nullptr and gets the stored last_event and
-// last_report of the most recent trade instead.
+// array; a status call passes nullptr and gets only the monitor state - the
+// last trade belongs to the self.market.event tool, which hands it out once
+// and then clears it.
 static std::string MonitorJson(bool running,
                                const std::vector<size_t>& indices,
                                int interval_sec, const std::string& error,
@@ -1144,19 +1136,6 @@ static std::string MonitorJson(bool running,
             cJSON_AddItemToArray(array,
                                  parsed != nullptr ? parsed : cJSON_CreateString(text.c_str()));
         }
-    } else {
-        // What the last monitor cycle did and the full report of it: the
-        // whole payload the assistant needs to read a queued trade aloud.
-        std::lock_guard<std::mutex> lock(g_announce_mutex);
-        if (!g_last_event.empty()) {
-            cJSON_AddStringToObject(root, "last_event", g_last_event.c_str());
-        }
-        if (!g_last_report.empty()) {
-            cJSON* last_report = cJSON_Parse(g_last_report.c_str());
-            if (last_report != nullptr) {
-                cJSON_AddItemToObject(root, "last_report", last_report);
-            }
-        }
     }
 
     if (!error.empty()) {
@@ -1179,6 +1158,39 @@ std::string MarketNotifier::MonitorStatus() {
         interval_sec = monitor_interval_sec_;
     }
     return MonitorJson(monitor_running_, indices, interval_sec, "", nullptr);
+}
+
+// One-shot reader behind the self.market.event tool: the timestamped
+// description of the last trade plus the full report of the cycle it
+// happened in. Both are cleared as soon as they are read (and so is a wake
+// armed for them), which is what keeps the assistant from repeating the same
+// event in every later conversation - the next trade simply records a new
+// one.
+std::string MarketNotifier::LastEvent() {
+    std::lock_guard<std::mutex> lock(g_event_mutex);
+
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "found", !g_last_event.empty());
+    if (!g_last_event.empty()) {
+        cJSON_AddStringToObject(root, "last_event", g_last_event.c_str());
+        if (!g_last_report.empty()) {
+            cJSON* report = cJSON_Parse(g_last_report.c_str());
+            if (report != nullptr) {
+                cJSON_AddItemToObject(root, "last_report", report);
+            }
+        }
+        g_last_event.clear();
+        g_last_report.clear();
+    }
+    // The assistant is hearing about the event right now, so a wake armed
+    // for it would only produce a second, empty reading.
+    g_wake_pending = false;
+
+    char* json_str = cJSON_PrintUnformatted(root);
+    std::string result(json_str);
+    cJSON_free(json_str);
+    cJSON_Delete(root);
+    return result;
 }
 
 std::string MarketNotifier::StartMonitor(const std::string& asset, int interval_sec) {
@@ -1274,8 +1286,8 @@ std::string MarketNotifier::StopMonitor() {
     }
 
     ESP_LOGI(TAG, "Monitor stopped");
-    // Events queued right before the stop still deserve to be spoken.
-    DrainAnnouncements();
+    // A wake armed right before the stop still deserves to be fired.
+    MaybeWakeAssistant();
     return MonitorStatus();
 }
 
@@ -1302,12 +1314,11 @@ void MarketNotifier::MonitorTaskLoop() {
         }
 
         // Sleep first: StartMonitor() already did the first rounds, and the
-        // period matches the Python time.sleep(INTERVAL). Every second a
-        // queued trade announcement gets a chance to be spoken by the
-        // assistant, so an event that arrived while the device was busy
-        // still goes out during this window.
+        // period matches the Python time.sleep(INTERVAL). Every second the
+        // parked wake gets a chance to be fired, so an event that arrived
+        // while the device was busy still goes out at the next idle window.
         for (int slept = 0; monitor_running_ && slept < interval_sec; slept++) {
-            DrainAnnouncements();
+            MaybeWakeAssistant();
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
         if (!monitor_running_) {
@@ -1327,7 +1338,7 @@ void MarketNotifier::MonitorTaskLoop() {
                 ESP_LOGE(TAG, "Monitor cycle for %s failed: %s",
                          kAssets[index].key, error.c_str());
             }
-            DrainAnnouncements();
+            MaybeWakeAssistant();
         }
     }
 }

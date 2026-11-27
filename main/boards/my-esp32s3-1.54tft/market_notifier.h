@@ -37,10 +37,10 @@
  *    once the monitor runs unattended. The board stays silent unless the bot
  *    actually opens or closes a position: the beep and the popup stay as
  *    before, and a trade made by the background monitor additionally wakes
- *    the assistant with a short signal ("buy" / "sell"). On that signal the
- *    assistant calls self.market.monitor with action=status and reads the
- *    result aloud - last_event (action and PnL) and last_report (the full
- *    analysis report, the same JSON a manual self.market.analyze returns).
+ *    the assistant with the single word "event". The assistant is instructed
+ *    to call the self.market.event tool on that wake, which returns the
+ *    timestamped last_event (action and PnL) and the full last_report of the
+ *    trade's cycle - and clears them, so the same event is never read twice.
  */
 class MarketNotifier {
 public:
@@ -82,6 +82,17 @@ public:
 
     /** @brief JSON describing whether the monitor runs and with what settings. */
     std::string MonitorStatus();
+
+    /**
+     * @brief One-shot reader for the self.market.event MCP tool.
+     *
+     * @return JSON with `found`; while an unread event exists it also has
+     *         `last_event` (timestamped description of the trade) and
+     *         `last_report` (the full report of the cycle it happened in).
+     *         Both are cleared on read, so an event is handed out exactly
+     *         once and can never be repeated in a later conversation.
+     */
+    std::string LastEvent();
 
 private:
     static void MonitorTaskEntry(void* arg);
