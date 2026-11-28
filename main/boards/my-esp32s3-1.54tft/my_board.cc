@@ -1432,8 +1432,12 @@ public:
             "bought or sold, with the profit or loss on a sale) and "
             "`last_report` (the full analysis report of the cycle it happened "
             "in, exactly as you read it after a self.market.analyze). When "
-            "`found` is false there is no new event - say nothing about trades "
-            "then.\n"
+            "`found` is false there is NO new event: do not mention any trade "
+            "at all - never recall, repeat or summarise an older event from "
+            "memory or from earlier in this conversation, it has already been "
+            "reported and repeating it is strictly forbidden. If you were not "
+            "asked anything, reply nothing; if the user asks, just say there "
+            "are no new events.\n"
             "Args: none.",
             PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
                 return market_notifier_.LastEvent();

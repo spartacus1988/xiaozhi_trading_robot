@@ -533,6 +533,17 @@ void Application::InitializeProtocol() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
+                            // End the server session right away. Leaving the
+                            // channel open kept the conversation alive for
+                            // ~60 s: the next trade wake injected into that
+                            // stale session (and was dropped), and the server
+                            // closed it later with chit-chat that repeated
+                            // old trades from memory. A closed channel means
+                            // true silent standby and a fresh session per
+                            // event.
+                            if (protocol_->IsAudioChannelOpened()) {
+                                protocol_->CloseAudioChannel();
+                            }
                         } else {
                             SetDeviceState(kDeviceStateListening);
                         }
@@ -799,7 +810,11 @@ void Application::HandleWakeWordDetectedEvent() {
             });
             return;
         }
-        // Channel already opened, continue directly
+        // Channel already opened, continue directly. Move to connecting first:
+        // after a ManualStop session the device sits in idle while the channel
+        // is still open (until the server says goodbye), and the guard inside
+        // ContinueWakeWordInvoke would silently drop the wake in that state.
+        SetDeviceState(kDeviceStateConnecting);
         ContinueWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
@@ -823,7 +838,11 @@ void Application::HandleWakeWordDetectedEvent() {
     }
 }
 
-void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
+// `synthetic` marks the market notifier's programmatic wake (the single word
+// `event`): it speaks exactly one answer and must land in standby right after
+// it, instead of hanging in listening mode until the server ends the session
+// with its closing chit-chat - which used to repeat an old trade from memory.
+void Application::ContinueWakeWordInvoke(const std::string& wake_word, bool synthetic) {
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
         return;
@@ -848,12 +867,12 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     }
     // Set the chat state to wake word detected
     protocol_->SendWakeWordDetected(wake_word);
-    SetListeningMode(GetDefaultListeningMode());
+    SetListeningMode(synthetic ? kListeningModeManualStop : GetDefaultListeningMode());
 #else
     // Set flag to play popup sound after state changes to listening
     // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)
     play_popup_on_listening_ = true;
-    SetListeningMode(GetDefaultListeningMode());
+    SetListeningMode(synthetic ? kListeningModeManualStop : GetDefaultListeningMode());
 #endif
 }
 
@@ -1022,6 +1041,10 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 }
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
+    // Programmatic wake, only used by the market notifier for the `event`
+    // signal: run it in ManualStop mode so that every TTS segment ends in
+    // kDeviceStateIdle (see ContinueWakeWordInvoke) and the session never
+    // idles in listening mode waiting for a human reply.
     if (!protocol_) {
         return;
     }
@@ -1035,12 +1058,15 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this, wake_word]() {
-                ContinueWakeWordInvoke(wake_word);
+                ContinueWakeWordInvoke(wake_word, /*synthetic=*/true);
             });
             return;
         }
-        // Channel already opened, continue directly
-        ContinueWakeWordInvoke(wake_word);
+        // Channel already opened, continue directly; same as above, the
+        // device is in idle here and the connecting state must be set or the
+        // continuation would be dropped - the trade event would never be read.
+        SetDeviceState(kDeviceStateConnecting);
+        ContinueWakeWordInvoke(wake_word, /*synthetic=*/true);
     } else if (state == kDeviceStateSpeaking) {
         Schedule([this]() {
             AbortSpeaking(kAbortReasonNone);
