@@ -100,6 +100,7 @@ const AssetConfig kAssets[] = {
     // US stock: 1 day of 1 minute bars like the crypto rows. Outside market
     // hours the last candle simply stays put and the bot scores the close.
     {"nvda",  {"NVDA"},        "NVIDIA",           "1d", "1m", 2},
+    {"ant",   {"ANT"},         "Anthropic",        "1d", "1m", 2},
 };
 constexpr size_t kAssetCount = sizeof(kAssets) / sizeof(kAssets[0]);
 
