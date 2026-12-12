@@ -941,9 +941,22 @@ bool RunCycle(const AssetConfig* cfg, bool announce,
         if (price > bb_value.upper) score -= 1;  // overheated, expect a pullback
         else if (price < bb_value.lower) score += 1;  // oversold, expect a rally
     }
-    if (avg_vol > 0.0 && current_vol > avg_vol * 1.5) {
-        if (price > closes[closes.size() - 2]) score += 1;
-        else if (price < closes[closes.size() - 2]) score -= 1;
+    // Volume confirms the score: a surge strengthens the signal in the score's
+    // own direction - it adds to a positive score and deepens a negative one:
+    //   current >= 2x previous bar or 2x 20-bar average -> +/-2
+    //   current >  previous bar or    20-bar average    -> +/-1
+    // A neutral score has no direction to confirm, so it stays neutral.
+    if (score != 0) {
+        int vol_boost = 0;
+        bool double_vs_prev = prev_vol > 0.0 && current_vol >= prev_vol * 2.0;
+        bool double_vs_avg = avg_vol > 0.0 && current_vol >= avg_vol * 2.0;
+        if (double_vs_prev || double_vs_avg) {
+            vol_boost = 2;
+        } else if ((prev_vol > 0.0 && current_vol > prev_vol) ||
+                   (avg_vol > 0.0 && current_vol > avg_vol)) {
+            vol_boost = 1;
+        }
+        score += score > 0 ? vol_boost : -vol_boost;
     }
 
     const char* verdict = Verdict(score);
