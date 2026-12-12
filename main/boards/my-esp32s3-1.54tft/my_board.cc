@@ -227,14 +227,20 @@ public:
         // Clear old entries first
         nvs_erase_all(handle);
 
-        // Save count
-        uint32_t count = sniffer_log_.size();
+        // Only the newest NVS_SAVE_LIMIT entries are persisted: the NVS
+        // partition is 16 KB and a full sniffer log (100 entries) alone ate
+        // 91 of the 504 slots, leaving no room for settings writes.
+        constexpr uint32_t kNvsSaveLimit = 20;
+        uint32_t total = sniffer_log_.size();
+        uint32_t start = total > kNvsSaveLimit ? total - kNvsSaveLimit : 0;
+        uint32_t count = total - start;
         nvs_set_u32(handle, "count", count);
 
         // Save each entry
-        for (int i = 0; i < (int)count; i++) {
+        for (uint32_t i = 0; i < count; i++) {
             std::string key = "s" + std::to_string(i);
-            std::string value = sniffer_log_[i].short_info + "|" + sniffer_log_[i].description;
+            std::string value = sniffer_log_[start + i].short_info + "|" +
+                                sniffer_log_[start + i].description;
             nvs_set_str(handle, key.c_str(), value.c_str());
         }
 

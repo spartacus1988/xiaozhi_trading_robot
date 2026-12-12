@@ -128,7 +128,6 @@ struct BotState {
     double asset        = 0.0;
     double entry        = 0.0;
     double entry_time   = 0.0;
-    double base_volume  = 0.0;
 };
 
 // ---------- 1. Bot state ----------
@@ -155,7 +154,6 @@ BotState LoadState(const AssetConfig& cfg) {
             if ((item = cJSON_GetObjectItem(root, "asset")) && cJSON_IsNumber(item)) state.asset = item->valuedouble;
             if ((item = cJSON_GetObjectItem(root, "entry")) && cJSON_IsNumber(item)) state.entry = item->valuedouble;
             if ((item = cJSON_GetObjectItem(root, "entry_time")) && cJSON_IsNumber(item)) state.entry_time = item->valuedouble;
-            if ((item = cJSON_GetObjectItem(root, "base_volume")) && cJSON_IsNumber(item)) state.base_volume = item->valuedouble;
             cJSON_Delete(root);
         }
     }
@@ -169,7 +167,6 @@ void SaveState(const AssetConfig& cfg, const BotState& state) {
     cJSON_AddNumberToObject(root, "asset", state.asset);
     cJSON_AddNumberToObject(root, "entry", state.entry);
     cJSON_AddNumberToObject(root, "entry_time", state.entry_time);
-    cJSON_AddNumberToObject(root, "base_volume", state.base_volume);
     char* json_str = cJSON_PrintUnformatted(root);
     std::string payload(json_str);
     cJSON_free(json_str);
@@ -874,15 +871,6 @@ bool RunCycle(const AssetConfig* cfg, bool announce,
 
     BotState state = LoadState(*cfg);
 
-    // The volume of the very first bar is the baseline for the relative volume.
-    if (state.base_volume == 0.0 && !volumes.empty()) {
-        state.base_volume = volumes.back();
-        SaveState(*cfg, state);
-    }
-    double base_vol = state.base_volume > 0.0 ? state.base_volume : 1.0;
-    double current_vol = volumes.back();
-    double rel_vol = current_vol / base_vol;
-
     const double price = closes.back();
     const int dec = cfg->decimals;
 
@@ -894,12 +882,40 @@ bool RunCycle(const AssetConfig* cfg, bool announce,
     auto adx_value = Adx(highs, lows, closes, kAdxPeriod);
     auto bb_value = Bollinger(closes, kBbPeriod, kBbMult);
 
+    // Yahoo often sends 0 volume for the tail bars (the still-forming minute,
+    // or the empty minutes after a session closes), so walk back to the newest
+    // bar that actually traded: that bar is the "current" volume. The previous
+    // one is picked the same way - the raw series regularly contains a
+    // 0-volume minute right before the last traded one. Both bars are already
+    // in the response - nothing to store in NVS and no extra request to make.
+    int last = (int)volumes.size() - 1;
+    while (last > 0 && !(volumes[last] > 0.0)) --last;
+    double current_vol = volumes[last];
+    int prev_idx = last - 1;
+    while (prev_idx >= 0 && !(volumes[prev_idx] > 0.0)) --prev_idx;
+    double prev_vol = prev_idx >= 0 ? volumes[prev_idx] : 0.0;
+
+    // Average over the last kVolAvgPeriod bars that carry data; zero-volume
+    // bars are skipped so empty minutes do not drag the baseline down.
     double avg_vol = 0.0;
-    if ((int)volumes.size() >= kVolAvgPeriod) {
-        for (int i = 0; i < kVolAvgPeriod; i++) {
-            avg_vol += volumes[volumes.size() - kVolAvgPeriod + i];
+    int avg_count = 0;
+    for (int i = last; i >= 0 && avg_count < kVolAvgPeriod; --i) {
+        if (volumes[i] > 0.0) {
+            avg_vol += volumes[i];
+            ++avg_count;
         }
-        avg_vol /= kVolAvgPeriod;
+    }
+    if (avg_count > 0) {
+        avg_vol /= avg_count;
+    }
+
+    // Relative volume against the previous bar; if that bar traded nothing,
+    // fall back to the 20-bar average as the baseline.
+    double rel_vol = 0.0;
+    if (prev_vol > 0.0) {
+        rel_vol = current_vol / prev_vol;
+    } else if (avg_vol > 0.0) {
+        rel_vol = current_vol / avg_vol;
     }
 
     // ---------- Score, exactly as in the "ГЛОБАЛЬНЫЙ ПОДСЧЕТ ОЧКОВ" block ----------
@@ -1018,6 +1034,7 @@ bool RunCycle(const AssetConfig* cfg, bool announce,
     if (avg_vol > 0.0) {
         cJSON* vol_json = cJSON_CreateObject();
         cJSON_AddNumberToObject(vol_json, "current", current_vol);
+        cJSON_AddNumberToObject(vol_json, "previous", prev_vol);
         cJSON_AddNumberToObject(vol_json, "average", avg_vol);
         cJSON_AddNumberToObject(vol_json, "relative", rel_vol);
         cJSON_AddStringToObject(vol_json, "tag",
