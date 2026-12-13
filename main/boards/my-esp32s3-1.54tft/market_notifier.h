@@ -73,16 +73,42 @@ public:
      *              "ant"
      *              (case-insensitive).
      * @param interval_sec polling period, clamped to [10, 3600] seconds.
+     * @param history_asset when non-empty, the asset whose last 10 closed
+     *              deals are kept in NVS (a ring buffer: fresh deals replace
+     *              the oldest). Read back with TradeHistory(). The choice is
+     *              persisted until another asset is named; empty leaves it
+     *              unchanged. Must be a single known asset key.
      * @return JSON with the monitor state plus one first-cycle report per
      *         asset under "reports".
      */
-    std::string StartMonitor(const std::string& asset, int interval_sec);
+    std::string StartMonitor(const std::string& asset, int interval_sec,
+                             const std::string& history_asset = "");
 
     /** @brief Stop the background monitor. Safe to call when it is stopped. */
     std::string StopMonitor();
 
     /** @brief JSON describing whether the monitor runs and with what settings. */
     std::string MonitorStatus();
+
+    /**
+     * @brief Reader for the self.market.trade_history MCP tool.
+     *
+     * Only CLOSED round trips are stored, so `last_buy`/`last_sell` are the
+     * buy that preceded the latest sell - while the bot holds an open
+     * position the current entry is deliberately not reported as the last
+     * buy.
+     *
+     * @param asset one of "gold", "btc", "eth", "ltc", "doge", "trump",
+     *              "nvda", "ant" (case-insensitive).
+     * @return JSON with `found`; when found: `last_buy` and `last_sell`
+     *         (datetime, price and the score of the cycle that bought /
+     *         sold), `deposit` (cash that went into the last buy),
+     *         `profit_usd` / `profit_pct` (profit or loss in dollars
+     *         and in percent of that deposit), `in_position`, and - for the
+     *         asset designated with `history_asset` at monitor start -
+     *         `history`: up to 10 closed deals, oldest first.
+     */
+    std::string TradeHistory(const std::string& asset);
 
     /**
      * @brief One-shot reader for the self.market.event MCP tool.

@@ -1394,14 +1394,26 @@ public:
             "`trump`, `nvda` or `ant`, used by `start`.\n"
             "  `interval_sec`: polling period for `start`, 10-3600 seconds, "
             "defaults to 60.\n"
+            "  `history_asset`: optional, one asset key, used by `start`. When "
+            "set, the last 10 CLOSED deals of that single asset are kept in "
+            "flash (a ring buffer: fresh deals push out the oldest) and can be "
+            "read with `self.market.trade_history`. The choice persists across "
+            "monitor restarts and reboots until another asset is named. Use it "
+            "when the user asks to start the monitor AND keep history for one "
+            "named asset, e.g. «Запусти монитор и сохраняй историю по биткойну» "
+            "-> `action`=`start`, `history_asset`=`btc` (map the spoken asset "
+            "name to its key: биткоин/btc, эфириум/eth, золото/gold, лайткоин/"
+            "ltc, доджкоин/doge, трамп/trump, нвидия/nvda, антропик/ant).\n"
             "Returns: for `start` a `monitor` object with `assets` and one fresh "
             "first-cycle analysis report per asset in `reports`; otherwise a "
-            "`monitor` object with `running`, `assets` and `interval_sec`. The "
+            "`monitor` object with `running`, `assets` and `interval_sec` (plus "
+            "`history_asset` when one is set). The "
             "last trade is not part of it - read it with `self.market.event`.",
             PropertyList({
                 Property("action", kPropertyTypeString, std::string("start")),
                 Property("asset", kPropertyTypeString, std::string("all")),
-                Property("interval_sec", kPropertyTypeInteger, 60, 10, 3600)
+                Property("interval_sec", kPropertyTypeInteger, 60, 10, 3600),
+                Property("history_asset", kPropertyTypeString, std::string(""))
             }),
             [this](const PropertyList& properties) -> ReturnValue {
                 std::string action = properties["action"].value<std::string>();
@@ -1416,7 +1428,8 @@ public:
                 }
                 return market_notifier_.StartMonitor(
                     properties["asset"].value<std::string>(),
-                    properties["interval_sec"].value<int>());
+                    properties["interval_sec"].value<int>(),
+                    properties["history_asset"].value<std::string>());
             });
 
         // The monitor used to hand its trades over through a `buy` / `sell`
@@ -1447,6 +1460,44 @@ public:
             "Args: none.",
             PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
                 return market_notifier_.LastEvent();
+            });
+
+        // Per-asset trade history: what the monitor records on every closed
+        // round trip (date, time and price of the buy and of the sell, plus
+        // the profit against the deposit of that buy). Only closed deals are
+        // stored, so the "last buy" is always the one that preceded the
+        // latest sell - an open position never shows up as the last buy.
+        mcp_server.AddTool("self.market.trade_history",
+            "Read the saved trading history of one asset: the last CLOSED round "
+            "trip (last buy and last sell with date, time and price) plus the "
+            "profit or loss of that deal. Only closed deals are stored: while "
+            "the bot holds an open position, `last_buy`/`last_sell` still "
+            "describe the PREVIOUS deal that ended with the latest sell - the "
+            "current entry is not reported as the last buy (use "
+            "`self.market.analyze` to see the open position itself).\n"
+            "Args:\n"
+            "  `asset`: `gold`, `btc`, `eth`, `ltc`, `doge`, `trump`, `nvda` or "
+            "`ant`.\n"
+            "Returns: JSON with `found`; when found also: `last_buy` and "
+            "`last_sell` (`datetime` like \"2026-12-13 14:05:00\", `price` and "
+            "`score` - the score of the cycle that bought and of the cycle "
+            "that sold; ALWAYS read both scores aloud when reporting the "
+            "deal), `deposit` (USD that went into that buy), `profit_usd` "
+            "(absolute profit or loss in dollars) and `profit_pct` (profit or "
+            "loss in percent of the deposit at the last buy), plus "
+            "`in_position`. If this asset was designated with `history_asset` "
+            "when the monitor was started, the answer additionally has "
+            "`history`: up to 10 most recent closed deals, oldest first, each "
+            "with `buy` (datetime, price, score), `sell` (datetime, price, "
+            "score), `deposit`, `profit_usd` and `profit_pct` - voice the "
+            "scores of both sides of every deal you list.\n"
+            "Use it when the user asks about deals, trade history, the last "
+            "buy or sell, or the profit/loss of an asset.",
+            PropertyList({
+                Property("asset", kPropertyTypeString, std::string("btc"))
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                return market_notifier_.TradeHistory(properties["asset"].value<std::string>());
             });
 
         // Connectivity diagnosis from the device itself. The market tools fail

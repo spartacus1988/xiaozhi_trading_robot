@@ -128,6 +128,7 @@ struct BotState {
     double asset        = 0.0;
     double entry        = 0.0;
     double entry_time   = 0.0;
+    int    buy_score    = 0;   // score of the cycle that opened the position
 };
 
 // ---------- 1. Bot state ----------
@@ -154,6 +155,7 @@ BotState LoadState(const AssetConfig& cfg) {
             if ((item = cJSON_GetObjectItem(root, "asset")) && cJSON_IsNumber(item)) state.asset = item->valuedouble;
             if ((item = cJSON_GetObjectItem(root, "entry")) && cJSON_IsNumber(item)) state.entry = item->valuedouble;
             if ((item = cJSON_GetObjectItem(root, "entry_time")) && cJSON_IsNumber(item)) state.entry_time = item->valuedouble;
+            if ((item = cJSON_GetObjectItem(root, "buy_score")) && cJSON_IsNumber(item)) state.buy_score = (int)item->valuedouble;
             cJSON_Delete(root);
         }
     }
@@ -167,6 +169,7 @@ void SaveState(const AssetConfig& cfg, const BotState& state) {
     cJSON_AddNumberToObject(root, "asset", state.asset);
     cJSON_AddNumberToObject(root, "entry", state.entry);
     cJSON_AddNumberToObject(root, "entry_time", state.entry_time);
+    cJSON_AddNumberToObject(root, "buy_score", state.buy_score);
     char* json_str = cJSON_PrintUnformatted(root);
     std::string payload(json_str);
     cJSON_free(json_str);
@@ -180,6 +183,178 @@ void SaveState(const AssetConfig& cfg, const BotState& state) {
     nvs_set_str(handle, "state", payload.c_str());
     nvs_commit(handle);
     nvs_close(handle);
+}
+
+// ---------- 1b. Trade history (closed round trips) ----------
+
+// Only a CLOSED round trip is ever recorded: the stored "last buy" is the
+// buy that preceded the latest sell, so while the bot holds an open
+// position the current entry never shows up as the last buy (that is what
+// the self.market.trade_history tool documents and returns).
+constexpr int kHistoryLimit = 10;
+
+// The asset whose last kHistoryLimit closed deals are kept in NVS. Chosen
+// with the `history_asset` argument of self.market.monitor (voice: "запусти
+// монитор и сохраняй историю по биткойну") and kept until another asset is
+// named. Lives in its own namespace so it costs one entry and survives
+// monitor restarts and reboots.
+std::string HistoryAssetKey() {
+    nvs_handle_t handle;
+    if (nvs_open("mkt_hist", NVS_READONLY, &handle) != ESP_OK) {
+        return "";
+    }
+    char buf[16] = {0};
+    size_t len = sizeof(buf);
+    esp_err_t err = nvs_get_str(handle, "asset", buf, &len);
+    nvs_close(handle);
+    return err == ESP_OK ? std::string(buf) : std::string("");
+}
+
+void SetHistoryAssetKey(const std::string& key) {
+    nvs_handle_t handle;
+    if (nvs_open("mkt_hist", NVS_READWRITE, &handle) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to open NVS for the history asset");
+        return;
+    }
+    nvs_set_str(handle, "asset", key.c_str());
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+// Drops a key from a namespace. Used when the history moves to another
+// asset: only the designated asset ever rewrites its "trades" ring buffer,
+// so without this erase the old buffer would sit in flash forever (the
+// partition is 16 KB, one buffer costs ~45 of its 504 entries).
+void EraseNvsKey(const std::string& ns, const char* key) {
+    nvs_handle_t handle;
+    if (nvs_open(ns.c_str(), NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    nvs_erase_key(handle, key);
+    nvs_commit(handle);
+    nvs_close(handle);
+}
+
+// Human readable stamp for a stored trade time; empty until the boot time
+// sync has set the RTC (before that the year reads 1970).
+std::string FormatTradeTime(double unix_time) {
+    time_t t = (time_t)unix_time;
+    struct tm tm_val;
+    localtime_r(&t, &tm_val);
+    if (tm_val.tm_year + 1900 < 2020) {
+        return "";
+    }
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_val);
+    return buf;
+}
+
+std::string ReadNvsString(const std::string& ns, const char* key) {
+    nvs_handle_t handle;
+    if (nvs_open(ns.c_str(), NVS_READONLY, &handle) != ESP_OK) {
+        return "";
+    }
+    size_t len = 0;
+    if (nvs_get_str(handle, key, nullptr, &len) != ESP_OK || len == 0 || len > 4000) {
+        nvs_close(handle);
+        return "";
+    }
+    std::string value;
+    value.resize(len);
+    if (nvs_get_str(handle, key, value.data(), &len) != ESP_OK) {
+        nvs_close(handle);
+        return "";
+    }
+    nvs_close(handle);
+    while (!value.empty() && value.back() == '\0') {
+        value.pop_back();
+    }
+    return value;
+}
+
+bool WriteNvsString(const std::string& ns, const char* key, const std::string& value) {
+    nvs_handle_t handle;
+    if (nvs_open(ns.c_str(), NVS_READWRITE, &handle) != ESP_OK) {
+        return false;
+    }
+    esp_err_t err = nvs_set_str(handle, key, value.c_str());
+    if (err == ESP_OK) {
+        nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "NVS write %s/%s failed: %s", ns.c_str(), key, esp_err_to_name(err));
+    }
+    return err == ESP_OK;
+}
+
+// One record of a closed round trip, shared by the per-asset "last_trade"
+// (always written) and the "trades" ring buffer (the designated asset only).
+cJSON* MakeTradeRecord(double buy_time, double buy_price, double deposit,
+                       double sell_time, double sell_price,
+                       double pnl_usd, double pnl_pct,
+                       int buy_score, int sell_score) {
+    cJSON* rec = cJSON_CreateObject();
+    cJSON_AddNumberToObject(rec, "bt", buy_time);
+    cJSON_AddNumberToObject(rec, "bp", buy_price);
+    cJSON_AddNumberToObject(rec, "dep", deposit);
+    cJSON_AddNumberToObject(rec, "st", sell_time);
+    cJSON_AddNumberToObject(rec, "sp", sell_price);
+    cJSON_AddNumberToObject(rec, "pnl", pnl_usd);
+    cJSON_AddNumberToObject(rec, "pct", pnl_pct);
+    cJSON_AddNumberToObject(rec, "bs", buy_score);
+    cJSON_AddNumberToObject(rec, "ss", sell_score);
+    return rec;
+}
+
+// Called from RunCycle right after the bot closes a position. The deposit
+// is the cash that went into the buy (amount * entry price, the bot is
+// all-in), the profit is what the sale brought back. "last_trade" is
+// overwritten (fresh data replaces old); for the designated history asset
+// the same record is appended to a ring buffer of the newest
+// kHistoryLimit deals, dropping the oldest.
+void RecordClosedTrade(const AssetConfig& cfg, double buy_time, double buy_price,
+                       double deposit, double sell_time, double sell_price,
+                       double pnl_usd, double pnl_pct,
+                       int buy_score, int sell_score) {
+    const std::string ns = StateNamespace(cfg);
+    const bool keep_history = (cfg.key == HistoryAssetKey());
+
+    cJSON* rec = MakeTradeRecord(buy_time, buy_price, deposit,
+                                 sell_time, sell_price, pnl_usd, pnl_pct,
+                                 buy_score, sell_score);
+    char* rec_str = cJSON_PrintUnformatted(rec);
+    std::string last_trade(rec_str);
+    cJSON_free(rec_str);
+
+    if (!WriteNvsString(ns, "last_trade", last_trade)) {
+        ESP_LOGE(TAG, "Failed to save the last trade for %s", cfg.key);
+    }
+
+    if (!keep_history) {
+        cJSON_Delete(rec);
+        return;
+    }
+
+    cJSON* array = cJSON_Parse(ReadNvsString(ns, "trades").c_str());
+    if (!cJSON_IsArray(array)) {
+        array = cJSON_CreateArray();
+    }
+    cJSON_AddItemToArray(array, rec);  // ownership moves to the array
+    while (cJSON_GetArraySize(array) > kHistoryLimit) {
+        cJSON_DeleteItemFromArray(array, 0);  // ring buffer: drop the oldest
+    }
+    const int history_count = cJSON_GetArraySize(array);
+    char* arr_str = cJSON_PrintUnformatted(array);
+    std::string payload(arr_str);
+    cJSON_free(arr_str);
+    cJSON_Delete(array);
+    if (!WriteNvsString(ns, "trades", payload)) {
+        ESP_LOGE(TAG, "Failed to save the trade history for %s", cfg.key);
+    } else {
+        ESP_LOGI(TAG, "Recorded a closed deal for %s (%d/10 in history)",
+                 cfg.key, history_count);
+    }
 }
 
 // ---------- 2. Data loading ----------
@@ -745,6 +920,7 @@ const char* BotAction(double price, int score, BotState& state,
             state.asset = 0.0;
             state.entry = 0.0;
             state.entry_time = 0.0;
+            state.buy_score = 0;  // the buy score travels into the trade record
         }
     } else {
         // We are in cash and looking for an entry.
@@ -761,6 +937,7 @@ const char* BotAction(double price, int score, BotState& state,
             state.usd = 0.0;
             state.entry = price;
             state.entry_time = now;
+            state.buy_score = score;  // remembered for the closed-trade record
         }
     }
 
@@ -962,9 +1139,26 @@ bool RunCycle(const AssetConfig* cfg, bool announce,
     const char* verdict = Verdict(score);
 
     // ---------- Run the trading bot and persist the new state ----------
+    // Capture the open position before BotAction zeroes it on a close: the
+    // deposit is the all-in cash that bought it (amount * entry price) and
+    // buy_score is the score of the cycle that opened it.
+    const double open_entry = state.entry;
+    const double open_entry_time = state.entry_time;
+    const double open_deposit = state.asset * state.entry;
+    const int open_buy_score = state.buy_score;
     double pnl_pct = 0.0, pnl_usd = 0.0, hold_time_min = 0.0;
     const char* action = BotAction(price, score, state, pnl_pct, pnl_usd, hold_time_min);
     SaveState(*cfg, state);
+
+    // A closing action ends a round trip: record its buy and sell (profit,
+    // deposit and the score of both cycles) as the asset's newest trade.
+    if (open_deposit > 0.0 &&
+        (strcmp(action, "STOP_LOSS") == 0 || strcmp(action, "TAKE_PROFIT") == 0 ||
+         strcmp(action, "SELL") == 0 || strcmp(action, "TIME_EXIT") == 0)) {
+        RecordClosedTrade(*cfg, open_entry_time, open_entry, open_deposit,
+                          (double)time(nullptr), price, pnl_usd, pnl_pct,
+                          open_buy_score, score);
+    }
 
     // ---------- Build the MCP payload ----------
     cJSON* root = cJSON_CreateObject();
@@ -1137,6 +1331,124 @@ std::string MarketNotifier::Analyze(const std::string& asset) {
     return report;
 }
 
+// Turns one stored trade record into the payload shape the assistant reads
+// aloud: readable datetimes next to the raw numbers, profit always relative
+// to the deposit that went into the buy.
+static void AddTradeFields(cJSON* root, cJSON* rec) {
+    double bt = 0, bp = 0, dep = 0, st = 0, sp = 0, pnl = 0, pct = 0;
+    double bs = 0, ss = 0;
+    bool has_bs = false, has_ss = false;
+    cJSON* item;
+    if ((item = cJSON_GetObjectItem(rec, "bt")) && cJSON_IsNumber(item)) bt = item->valuedouble;
+    if ((item = cJSON_GetObjectItem(rec, "bp")) && cJSON_IsNumber(item)) bp = item->valuedouble;
+    if ((item = cJSON_GetObjectItem(rec, "dep")) && cJSON_IsNumber(item)) dep = item->valuedouble;
+    if ((item = cJSON_GetObjectItem(rec, "st")) && cJSON_IsNumber(item)) st = item->valuedouble;
+    if ((item = cJSON_GetObjectItem(rec, "sp")) && cJSON_IsNumber(item)) sp = item->valuedouble;
+    if ((item = cJSON_GetObjectItem(rec, "pnl")) && cJSON_IsNumber(item)) pnl = item->valuedouble;
+    if ((item = cJSON_GetObjectItem(rec, "pct")) && cJSON_IsNumber(item)) pct = item->valuedouble;
+    if ((item = cJSON_GetObjectItem(rec, "bs")) && cJSON_IsNumber(item)) { bs = item->valuedouble; has_bs = true; }
+    if ((item = cJSON_GetObjectItem(rec, "ss")) && cJSON_IsNumber(item)) { ss = item->valuedouble; has_ss = true; }
+
+    cJSON* buy = cJSON_CreateObject();
+    cJSON_AddNumberToObject(buy, "time", bt);
+    std::string stamp = FormatTradeTime(bt);
+    if (!stamp.empty()) cJSON_AddStringToObject(buy, "datetime", stamp.c_str());
+    cJSON_AddNumberToObject(buy, "price", bp);
+    if (has_bs) cJSON_AddNumberToObject(buy, "score", bs);
+    cJSON_AddItemToObject(root, "last_buy", buy);
+
+    cJSON* sell = cJSON_CreateObject();
+    cJSON_AddNumberToObject(sell, "time", st);
+    stamp = FormatTradeTime(st);
+    if (!stamp.empty()) cJSON_AddStringToObject(sell, "datetime", stamp.c_str());
+    cJSON_AddNumberToObject(sell, "price", sp);
+    if (has_ss) cJSON_AddNumberToObject(sell, "score", ss);
+    cJSON_AddItemToObject(root, "last_sell", sell);
+
+    cJSON_AddNumberToObject(root, "deposit", dep);
+    cJSON_AddNumberToObject(root, "profit_usd", pnl);
+    cJSON_AddNumberToObject(root, "profit_pct", pct);
+}
+
+std::string MarketNotifier::TradeHistory(const std::string& asset) {
+    size_t index = 0;
+    std::string error;
+    if (!ResolveAsset(asset, index, error)) {
+        return ErrorJson(error);
+    }
+    const AssetConfig* cfg = &kAssets[index];
+    const std::string ns = StateNamespace(*cfg);
+    BotState state = LoadState(*cfg);
+
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "asset", cfg->key);
+    cJSON_AddStringToObject(root, "name", cfg->name);
+    // Only closed round trips are stored, so last_buy/last_sell always
+    // describe the deal that ended with the latest sell - even while a new
+    // position is already open.
+    cJSON_AddBoolToObject(root, "in_position", state.asset > 0.0 && state.entry > 0.0);
+
+    cJSON* rec = cJSON_Parse(ReadNvsString(ns, "last_trade").c_str());
+    const bool found = cJSON_IsObject(rec);
+    cJSON_AddBoolToObject(root, "found", found);
+    if (found) {
+        AddTradeFields(root, rec);
+        cJSON_Delete(rec);
+    }
+
+    // The ring buffer of the last kHistoryLimit closed deals exists only for
+    // the asset designated at monitor start.
+    if (HistoryAssetKey() == cfg->key) {
+        cJSON* array = cJSON_Parse(ReadNvsString(ns, "trades").c_str());
+        if (cJSON_IsArray(array)) {
+            cJSON* history = cJSON_AddArrayToObject(root, "history");
+            cJSON* item;
+            cJSON_ArrayForEach(item, array) {
+                cJSON* entry = cJSON_CreateObject();
+                double bt = 0, bp = 0, dep = 0, st = 0, sp = 0, pnl = 0, pct = 0;
+                double bs = 0, ss = 0;
+                bool has_bs = false, has_ss = false;
+                cJSON* field;
+                if ((field = cJSON_GetObjectItem(item, "bt")) && cJSON_IsNumber(field)) bt = field->valuedouble;
+                if ((field = cJSON_GetObjectItem(item, "bp")) && cJSON_IsNumber(field)) bp = field->valuedouble;
+                if ((field = cJSON_GetObjectItem(item, "dep")) && cJSON_IsNumber(field)) dep = field->valuedouble;
+                if ((field = cJSON_GetObjectItem(item, "st")) && cJSON_IsNumber(field)) st = field->valuedouble;
+                if ((field = cJSON_GetObjectItem(item, "sp")) && cJSON_IsNumber(field)) sp = field->valuedouble;
+                if ((field = cJSON_GetObjectItem(item, "pnl")) && cJSON_IsNumber(field)) pnl = field->valuedouble;
+                if ((field = cJSON_GetObjectItem(item, "pct")) && cJSON_IsNumber(field)) pct = field->valuedouble;
+                if ((field = cJSON_GetObjectItem(item, "bs")) && cJSON_IsNumber(field)) { bs = field->valuedouble; has_bs = true; }
+                if ((field = cJSON_GetObjectItem(item, "ss")) && cJSON_IsNumber(field)) { ss = field->valuedouble; has_ss = true; }
+
+                cJSON* buy = cJSON_CreateObject();
+                std::string stamp = FormatTradeTime(bt);
+                if (!stamp.empty()) cJSON_AddStringToObject(buy, "datetime", stamp.c_str());
+                cJSON_AddNumberToObject(buy, "price", bp);
+                if (has_bs) cJSON_AddNumberToObject(buy, "score", bs);
+                cJSON_AddItemToObject(entry, "buy", buy);
+
+                cJSON* sell = cJSON_CreateObject();
+                stamp = FormatTradeTime(st);
+                if (!stamp.empty()) cJSON_AddStringToObject(sell, "datetime", stamp.c_str());
+                cJSON_AddNumberToObject(sell, "price", sp);
+                if (has_ss) cJSON_AddNumberToObject(sell, "score", ss);
+                cJSON_AddItemToObject(entry, "sell", sell);
+
+                cJSON_AddNumberToObject(entry, "deposit", dep);
+                cJSON_AddNumberToObject(entry, "profit_usd", pnl);
+                cJSON_AddNumberToObject(entry, "profit_pct", pct);
+                cJSON_AddItemToArray(history, entry);
+            }
+            cJSON_Delete(array);
+        }
+    }
+
+    char* json_str = cJSON_PrintUnformatted(root);
+    std::string result(json_str);
+    cJSON_free(json_str);
+    cJSON_Delete(root);
+    return result;
+}
+
 // Serialises the monitor state into the tool payload. `reports`, when given,
 // are the fresh first-cycle reports of a start call and travel as a "reports"
 // array; a status call passes nullptr and gets only the monitor state - the
@@ -1160,6 +1472,12 @@ static std::string MonitorJson(bool running,
             cJSON_AddStringToObject(monitor, "asset", kAssets[indices[0]].key);
         }
         cJSON_AddNumberToObject(monitor, "interval_sec", interval_sec);
+    }
+    // The asset whose trade history is being kept in NVS (chosen with the
+    // `history_asset` argument of a start call); empty when none is set.
+    std::string history_asset = HistoryAssetKey();
+    if (!history_asset.empty()) {
+        cJSON_AddStringToObject(monitor, "history_asset", history_asset.c_str());
     }
     cJSON_AddItemToObject(root, "monitor", monitor);
 
@@ -1227,7 +1545,35 @@ std::string MarketNotifier::LastEvent() {
     return result;
 }
 
-std::string MarketNotifier::StartMonitor(const std::string& asset, int interval_sec) {
+std::string MarketNotifier::StartMonitor(const std::string& asset, int interval_sec,
+                                         const std::string& history_asset) {
+    // The optional history asset is resolved first so an unknown name fails
+    // the whole call instead of silently starting without history saving.
+    if (!history_asset.empty()) {
+        size_t hist_index = 0;
+        std::string hist_error;
+        if (!ResolveAsset(history_asset, hist_index, hist_error)) {
+            return ErrorJson(hist_error);
+        }
+        // Moving the history to another asset frees the old ring buffer
+        // right away - only the designated asset ever rewrites it, so a
+        // stale one would never be overwritten (same asset: keep appending).
+        const std::string old_key = HistoryAssetKey();
+        const std::string new_key = kAssets[hist_index].key;
+        if (!old_key.empty() && old_key != new_key) {
+            for (size_t i = 0; i < kAssetCount; i++) {
+                if (old_key == kAssets[i].key) {
+                    EraseNvsKey(StateNamespace(kAssets[i]), "trades");
+                    ESP_LOGI(TAG, "Cleared the old trade history of %s", old_key.c_str());
+                    break;
+                }
+            }
+        }
+        SetHistoryAssetKey(new_key);
+        ESP_LOGI(TAG, "Trade history will be kept for %s (last %d closed deals)",
+                 new_key.c_str(), kHistoryLimit);
+    }
+
     // "all" (the tool default) monitors every asset at once; anything else
     // must be a single known asset.
     std::vector<size_t> indices;

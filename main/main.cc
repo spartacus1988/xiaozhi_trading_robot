@@ -27,7 +27,7 @@ static void LogNvsUsage(const char* stage) {
         "board", "mqtt", "websocket", "assets", "audio", "display",
         "network", "vendor", "wifi", "sniffer",
         "mkt_gold", "mkt_btc", "mkt_eth", "mkt_ltc", "mkt_doge",
-        "mkt_trump", "mkt_nvda", "mkt_ant",
+        "mkt_trump", "mkt_nvda", "mkt_ant", "mkt_hist",
     };
     for (const char* ns : kNamespaces) {
         nvs_handle_t handle;
